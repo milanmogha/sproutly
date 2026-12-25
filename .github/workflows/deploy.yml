@@ -1,11 +1,6 @@
+
 name: Deploy Sproutly
 
-# Deploys on every push to main, and on demand.
-#
-# Runs on a **self-hosted** runner that lives on the VPS itself. A
-# GitHub-hosted runner cannot be used: Hostinger's edge firewall drops inbound
-# port 22, so `ssh` from GitHub times out. Outbound works, so the box dials out
-# to GitHub and the deploy becomes a local file copy — no SSH key in CI at all.
 on:
   push:
     branches: [main]
@@ -15,127 +10,82 @@ on:
       - '.github/workflows/deploy.yml'
   workflow_dispatch:
 
-# One deploy at a time. Two overlapping rsyncs into the same release directory
-# would interleave files and leave a half-updated build running.
 concurrency:
   group: sproutly-deploy
   cancel-in-progress: false
 
-env:
-  DEPLOY_ROOT: /Milan/sproutly
-  API_PORT: '8500'
-  WEB_PORT: '8501'
-
 jobs:
-  backend:
-    name: API
-    runs-on: [self-hosted, sproutly]
+  deploy:
+    name: Build and Deploy
+    runs-on: [self-hosted, linux, x64, sproutly]
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout code
+        uses: actions/checkout@v4
 
-      - name: Install and build
-        working-directory: Backend
-        run: |
-          npm ci
-          npm run build
-
-      - name: Publish release
-        working-directory: Backend
+      - name: Sync backend source
         run: |
           set -euo pipefail
-          RELEASE="$DEPLOY_ROOT/backend/release"
-          mkdir -p "$RELEASE"
-          # `dist` and the production dependency tree are the whole runtime.
-          # --delete keeps the release honest: a file deleted in git must not
-          # linger on the server and keep getting served.
-          rsync -a --delete dist/ "$RELEASE/dist/"
-          rsync -a package.json package-lock.json "$RELEASE/"
-          cd "$RELEASE"
-          npm ci --omit=dev
+          rsync -a \
+            --exclude='.env' \
+            --exclude='.env.*' \
+            --exclude='node_modules/' \
+            --exclude='dist/' \
+            --exclude='uploads/' \
+            --exclude='firebase-service-account.json' \
+            "$GITHUB_WORKSPACE/Backend/" \
+            /opt/projects/sproutly/Backend/
 
-      - name: Seed the super admin
+      - name: Sync web source
         run: |
           set -euo pipefail
-          cd "$DEPLOY_ROOT/backend/release"
-          # Idempotent — it logs "already exists" on every deploy after the
-          # first. It runs the compiled seeder, not `npm run seed`, because
-          # that one needs ts-node and the production install omits dev deps.
-          # Without this a fresh database has no account at all and nobody can
-          # sign in, which is a silent failure: the API is up and healthy.
-          node dist/database/seeders/super-admin.seeder.js 2>&1 | grep -iE "super admin|error" || true
+          rsync -a \
+            --exclude='.env' \
+            --exclude='.env.*' \
+            --exclude='node_modules/' \
+            --exclude='.next/' \
+            "$GITHUB_WORKSPACE/Web/" \
+            /opt/projects/sproutly/Web/
 
-      - name: Restart
+      - name: Build Docker images
         run: |
           set -euo pipefail
-          cd "$DEPLOY_ROOT/backend/release"
-          # `--update-env` so a changed .env is picked up; pm2 otherwise reuses
-          # the environment captured when the process first started.
-          pm2 reload sproutly-api --update-env || pm2 start dist/main.js \
-            --name sproutly-api --cwd "$DEPLOY_ROOT/backend/release"
-          pm2 save
+          cd /opt/projects/sproutly
+          docker compose build backend web
 
-      - name: Smoke test
+      - name: Restart application containers
         run: |
           set -euo pipefail
+          cd /opt/projects/sproutly
+          docker compose up -d --no-deps backend web
+
+      - name: Seed super admin
+        run: |
+          set -euo pipefail
+          cd /opt/projects/sproutly
+          docker compose exec -T backend \
+            node dist/database/seeders/super-admin.seeder.js
+
+      - name: Verify deployment
+        run: |
+          set -euo pipefail
+          cd /opt/projects/sproutly
+
           for i in $(seq 1 20); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' \
-              -X POST "http://127.0.0.1:$API_PORT/api/auth/login" || true)
-            # 400 is the expected validation error for an empty body — it proves
-            # the app booted and is routing, which a 000/502 would not.
-            if [ "$code" = "400" ]; then echo "API healthy"; exit 0; fi
-            sleep 3
+            WEB=$(curl -s -o /dev/null -w '%{http_code}' \
+              http://127.0.0.1:8400 || true)
+
+            API=$(curl -s -o /dev/null -w '%{http_code}' \
+              http://127.0.0.1:8401/api/gallery || true)
+
+            if [ "$WEB" = "200" ] && [ "$API" = "401" ]; then
+              echo "Sproutly deployment successful"
+              exit 0
+            fi
+
+            sleep 5
           done
-          echo "API did not come up; last status: ${code:-none}"
-          pm2 logs sproutly-api --lines 40 --nostream || true
-          exit 1
 
-  web:
-    name: Web
-    runs-on: [self-hosted, sproutly]
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install and build
-        working-directory: Web
-        env:
-          # Baked in at build time — Next inlines NEXT_PUBLIC_* into the bundle,
-          # so this cannot be supplied later from the runtime environment.
-          NEXT_PUBLIC_API_BASE_URL: https://api.sproutly.duforge.tech/api
-        run: |
-          npm ci
-          npm run build
-
-      - name: Publish release
-        working-directory: Web
-        run: |
-          set -euo pipefail
-          RELEASE="$DEPLOY_ROOT/web/release"
-          mkdir -p "$RELEASE"
-          # The standalone output already contains the trimmed node_modules and
-          # a server.js entrypoint; static/ and public/ are not copied into it
-          # by Next, so they go alongside.
-          rsync -a --delete .next/standalone/ "$RELEASE/"
-          rsync -a --delete .next/static/ "$RELEASE/.next/static/"
-          [ -d public ] && rsync -a --delete public/ "$RELEASE/public/" || true
-
-      - name: Restart
-        run: |
-          set -euo pipefail
-          cd "$DEPLOY_ROOT/web/release"
-          pm2 reload sproutly-web --update-env || \
-            PORT="$WEB_PORT" HOSTNAME=127.0.0.1 pm2 start server.js \
-              --name sproutly-web --cwd "$DEPLOY_ROOT/web/release"
-          pm2 save
-
-      - name: Smoke test
-        run: |
-          set -euo pipefail
-          for i in $(seq 1 20); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' \
-              "http://127.0.0.1:$WEB_PORT/login/admin" || true)
-            if [ "$code" = "200" ]; then echo "Web healthy"; exit 0; fi
-            sleep 3
-          done
-          echo "Web did not come up; last status: ${code:-none}"
-          pm2 logs sproutly-web --lines 40 --nostream || true
+          docker compose ps
+          docker compose logs --tail=80 backend web
           exit 1

@@ -1,0 +1,54 @@
+services:
+  mongo:
+    image: mongo:7
+    container_name: sproutly-mongo
+    restart: unless-stopped
+    volumes:
+      - sproutly_mongo_data:/data/db
+    networks:
+      - sproutly
+
+  backend:
+    build:
+      context: ./Backend
+      dockerfile: Dockerfile
+    container_name: sproutly-backend
+    restart: unless-stopped
+    env_file:
+      - ./Backend/.env
+    environment:
+      PORT: 3000
+      MONGODB_URI: mongodb://mongo:27017/sproutly
+      MONGODB_DB_NAME: sproutly
+    ports:
+      - "127.0.0.1:8401:3000"
+    volumes:
+      - sproutly_uploads:/app/uploads
+    depends_on:
+      - mongo
+    networks:
+      - sproutly
+
+  web:
+    build:
+      context: ./Web
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE_URL: https://api-sproutly.duforge.tech/api
+    container_name: sproutly-web
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 3001
+    ports:
+      - "127.0.0.1:8400:3001"
+    depends_on:
+      - backend
+
+volumes:
+  sproutly_mongo_data:
+  sproutly_uploads:
+
+networks:
+  sproutly:
+    driver: bridge
